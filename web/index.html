@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Mention Alerts</title>
+<style>
+  :root{--blue:#1a5fb4;--line:#e3e3e3;--muted:#6b6b6b}
+  *{box-sizing:border-box}
+  body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;max-width:920px;margin:0 auto;padding:24px 16px;color:#222;background:#fafafa}
+  a{color:var(--blue)} h1{margin:0;font-size:28px} h1 a{color:inherit;text-decoration:none}
+  h2{margin:0 0 12px} h3{margin:0 0 10px}
+  header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+  nav a{margin-left:16px}
+  .card{background:#fff;border:1px solid var(--line);border-radius:8px;padding:16px;margin:0 0 16px}
+  label{display:block;font-size:13px;margin:10px 0 4px;color:#555}
+  input,select{width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;font:inherit;background:#fff}
+  button{padding:8px 14px;border:0;border-radius:6px;background:var(--blue);color:#fff;font:inherit;cursor:pointer;white-space:nowrap}
+  button.ghost{background:#eee;color:#333} button.danger{background:#fbeaea;color:#a5281b}
+  button:disabled{opacity:.55;cursor:default}
+  table{width:100%;border-collapse:collapse;font-size:14px} td,th{padding:8px;border-bottom:1px solid #eee;text-align:left;vertical-align:top}
+  .pill{font-size:11px;padding:2px 8px;border-radius:10px;color:#fff;text-transform:uppercase}
+  .high{background:#c0392b}.medium{background:#d68910}.low{background:#95a5a6}
+  .muted{color:var(--muted);font-size:13px} .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .row select{width:auto}
+  code{background:#f0f0f0;padding:1px 5px;border-radius:4px;word-break:break-word}
+  .notice{padding:10px 12px;border-radius:6px;margin:0 0 16px;background:#eaf4ea;color:#1e6b34}
+  .notice.err{background:#fbeaea;color:#a5281b} .notice.info{background:#eef3fb;color:#1a4a8a}
+  .wrap{overflow-x:auto}
+</style>
+</head>
+<body>
+<header>
+  <h1><a href="#/">🐭 Mention Alerts</a></h1>
+  <nav><a href="#/">Alerts</a><a href="#/settings">Settings</a></nav>
+</header>
+<main id="app"><p class="muted">Loading…</p></main>
+<noscript>This app needs JavaScript.</noscript>
+<!-- APP -->
+<script type="module" src="./app.js"></script>
+<!-- /APP -->
+</body>
+</html>

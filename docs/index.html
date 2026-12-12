@@ -1,0 +1,1061 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Mention Alerts</title>
+<style>
+  :root{--blue:#1a5fb4;--line:#e3e3e3;--muted:#6b6b6b}
+  *{box-sizing:border-box}
+  body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;max-width:920px;margin:0 auto;padding:24px 16px;color:#222;background:#fafafa}
+  a{color:var(--blue)} h1{margin:0;font-size:28px} h1 a{color:inherit;text-decoration:none}
+  h2{margin:0 0 12px} h3{margin:0 0 10px}
+  header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+  nav a{margin-left:16px}
+  .card{background:#fff;border:1px solid var(--line);border-radius:8px;padding:16px;margin:0 0 16px}
+  label{display:block;font-size:13px;margin:10px 0 4px;color:#555}
+  input,select{width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;font:inherit;background:#fff}
+  button{padding:8px 14px;border:0;border-radius:6px;background:var(--blue);color:#fff;font:inherit;cursor:pointer;white-space:nowrap}
+  button.ghost{background:#eee;color:#333} button.danger{background:#fbeaea;color:#a5281b}
+  button:disabled{opacity:.55;cursor:default}
+  table{width:100%;border-collapse:collapse;font-size:14px} td,th{padding:8px;border-bottom:1px solid #eee;text-align:left;vertical-align:top}
+  .pill{font-size:11px;padding:2px 8px;border-radius:10px;color:#fff;text-transform:uppercase}
+  .high{background:#c0392b}.medium{background:#d68910}.low{background:#95a5a6}
+  .muted{color:var(--muted);font-size:13px} .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .row select{width:auto}
+  code{background:#f0f0f0;padding:1px 5px;border-radius:4px;word-break:break-word}
+  .notice{padding:10px 12px;border-radius:6px;margin:0 0 16px;background:#eaf4ea;color:#1e6b34}
+  .notice.err{background:#fbeaea;color:#a5281b} .notice.info{background:#eef3fb;color:#1a4a8a}
+  .wrap{overflow-x:auto}
+</style>
+</head>
+<body>
+<header>
+  <h1><a href="#/">🐭 Mention Alerts</a></h1>
+  <nav><a href="#/">Alerts</a><a href="#/settings">Settings</a></nav>
+</header>
+<main id="app"><p class="muted">Loading…</p></main>
+<noscript>This app needs JavaScript.</noscript>
+<script type="module">
+// ----- src/query.js -----
+// Boolean alert queries.
+//   acme                     word
+//   "acme corp"              exact phrase
+//   acme AND pricing         both (AND is implied between adjacent terms)
+//   acme OR "acme inc"       either
+//   acme NOT job  /  -job    exclude
+//   (acme OR acmeco) review  grouping
+//   acme, acme corp, acmeco  comma list = any of these names; a multi-word item is a phrase
+//                            ("acme corp"). Commas bind loosest of all.
+
+function tokenize(input) {
+  const tokens = [];
+  const re = /\s*(?:(\()|(\))|"([^"]*)"|(-)(?=\S)|(,)|([^\s()",]+))/y;
+  let m;
+  while (!/^\s*$/.test(input.slice(re.lastIndex))) {
+    const at = re.lastIndex;
+    if (!(m = re.exec(input))) throw new Error(`Can't read query near: ${input.slice(at).trim()} (unclosed quote?)`);
+    if (m[1]) tokens.push({ type: "(" });
+    else if (m[2]) tokens.push({ type: ")" });
+    else if (m[3] !== undefined) { if (m[3].trim()) tokens.push({ type: "term", value: m[3].trim().toLowerCase(), phrase: true }); }
+    else if (m[4]) tokens.push({ type: "NOT" });
+    else if (m[5]) tokens.push({ type: "," });
+    else if (m[6]) {
+      const w = m[6];
+      if (w === "AND" || w === "OR" || w === "NOT") tokens.push({ type: w });
+      else tokens.push({ type: "term", value: w.toLowerCase(), phrase: false });
+    }
+  }
+  return tokens;
+}
+
+function parse(input) {
+  const tokens = tokenize(input);
+  if (!tokens.length) throw new Error("Query is empty");
+  return parseTokens(tokens);
+}
+
+// Split a token list at commas that aren't inside parentheses.
+function splitTopLevel(tokens) {
+  const parts = [[]];
+  let depth = 0;
+  for (const t of tokens) {
+    if (t.type === "(") depth++;
+    if (t.type === ")" && --depth < 0) throw new Error('Unexpected ")"');
+    if (t.type === "," && depth === 0) parts.push([]);
+    else parts[parts.length - 1].push(t);
+  }
+  if (depth > 0) throw new Error("Missing closing parenthesis");
+  return parts;
+}
+
+// Pull top-level exclusions (-x, NOT x, -"a b", -(a OR b)) out of an item's tokens.
+function liftExclusions(tokens) {
+  const rest = [], nots = [];
+  for (let j = 0; j < tokens.length; j++) {
+    if (tokens[j].type !== "NOT") { rest.push(tokens[j]); continue; }
+    let k = j + 1;
+    if (tokens[k]?.type === "(") {
+      for (let depth = 0; k < tokens.length; k++) {
+        if (tokens[k].type === "(") depth++;
+        if (tokens[k].type === ")" && --depth === 0) break;
+      }
+    }
+    if (k >= tokens.length) throw new Error("Nothing after NOT / -");
+    nots.push(tokens.slice(j, k + 1));
+    j = k;
+  }
+  return { rest, nots };
+}
+
+// Comma list: `cleartrip, clear trip -site:cleartrip.com`
+//   → (cleartrip OR "clear trip") AND NOT site:cleartrip.com
+// Items made only of plain words are names, so several words become one phrase,
+// and exclusions in any item apply to the whole list.
+function parseTokens(tokens) {
+  const parts = splitTopLevel(tokens);
+  if (parts.length === 1) return parseExpr(tokens);
+
+  const items = [], nots = [];
+  for (const part of parts) {
+    const lifted = liftExclusions(part);
+    nots.push(...lifted.nots);
+    const toks = lifted.rest;
+    if (!toks.length) continue; // tolerate ", ," and trailing commas
+    const node = toks.length > 1 && toks.every((t) => t.type === "term" && !t.phrase)
+      ? { op: "term", value: toks.map((t) => t.value).join(" "), phrase: true }
+      : parseTokens(toks);
+    if (!items.some((n) => JSON.stringify(n) === JSON.stringify(node))) items.push(node);
+  }
+  if (!items.length) throw new Error("Query needs at least one name or word to look for");
+
+  let ast = items.reduce((left, right) => ({ op: "or", left, right }));
+  const seen = new Set();
+  for (const n of nots) {
+    const node = parseExpr(n);
+    const key = JSON.stringify(node);
+    if (!seen.has(key)) { seen.add(key); ast = { op: "and", left: ast, right: node }; }
+  }
+  return ast;
+}
+
+// Recursive descent over a token list with no top-level commas.
+// Google-style precedence: OR binds tighter than AND, so
+// `"acme corp" OR acmeco -jobs` means ("acme corp" OR acmeco) AND NOT jobs.
+function parseExpr(tokens) {
+  let i = 0;
+  const peek = () => tokens[i];
+
+  function parseAnd() {
+    let node = parseOr();
+    while (peek() && peek().type !== ")") {
+      if (peek().type === "AND") i++;
+      node = { op: "and", left: node, right: parseOr() };
+    }
+    return node;
+  }
+  function parseOr() {
+    let node = parseNot();
+    while (peek()?.type === "OR") { i++; node = { op: "or", left: node, right: parseNot() }; }
+    return node;
+  }
+  function parseNot() {
+    if (peek()?.type === "NOT") { i++; return { op: "not", child: parseNot() }; }
+    return parseAtom();
+  }
+  function parseAtom() {
+    const t = tokens[i++];
+    if (!t) throw new Error("Query ended unexpectedly");
+    if (t.type === "(") {
+      // Find the matching ")" and parse the inside on its own (it may hold a comma list).
+      let depth = 1, j = i;
+      for (; j < tokens.length; j++) {
+        if (tokens[j].type === "(") depth++;
+        if (tokens[j].type === ")" && --depth === 0) break;
+      }
+      if (j >= tokens.length) throw new Error("Missing closing parenthesis");
+      const inner = tokens.slice(i, j);
+      if (!inner.length) throw new Error("Empty parentheses");
+      i = j + 1;
+      return parseTokens(inner);
+    }
+    if (t.type === "term") return { op: "term", value: t.value, phrase: t.phrase };
+    throw new Error(`Unexpected "${t.type}"`);
+  }
+
+  const ast = parseAnd();
+  if (i < tokens.length) throw new Error(`Unexpected "${tokens[i].type}"`);
+  return ast;
+}
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function termMatches(text, value) {
+  // Word-boundary match so "acme" doesn't hit "acmeville"; works for phrases too.
+  return new RegExp(`(^|[^\\p{L}\\p{N}])${escapeRe(value)}($|[^\\p{L}\\p{N}])`, "iu").test(text);
+}
+
+function matches(ast, text) {
+  switch (ast.op) {
+    case "term": return termMatches(text, ast.value);
+    case "and": return matches(ast.left, text) && matches(ast.right, text);
+    case "or": return matches(ast.left, text) || matches(ast.right, text);
+    case "not": return !matches(ast.child, text);
+  }
+  return false;
+}
+
+function collectTerms(ast, wantNegated, negated = false, out = []) {
+  if (ast.op === "term") { if (negated === wantNegated) out.push(ast); }
+  else if (ast.op === "not") collectTerms(ast.child, wantNegated, !negated, out);
+  else { collectTerms(ast.left, wantNegated, negated, out); collectTerms(ast.right, wantNegated, negated, out); }
+  return out;
+}
+
+const show = (t) => (t.phrase ? `"${t.value}"` : t.value);
+
+// Terms worth sending to search APIs: everything not under a NOT.
+const positiveTerms = (ast) => [...new Set(collectTerms(ast, false).map(show))];
+
+// Raw values of excluded terms, for checking text.
+const negativeTerms = (ast) => [...new Set(collectTerms(ast, true).map((t) => t.value))];
+const positiveValues = (ast) => [...new Set(collectTerms(ast, false).map((t) => t.value))];
+
+// Domains from `-site:example.com` exclusions. They're checked against each result's URL,
+// since the text never contains "site:...".
+const excludedSites = (ast) =>
+  negativeTerms(ast).filter((v) => v.startsWith("site:")).map((v) => v.slice(5).replace(/^www\./, "")).filter(Boolean);
+
+function isExcludedUrl(ast, url) {
+  const sites = excludedSites(ast);
+  if (!sites.length) return false;
+  try {
+    const host = new URL(url).hostname.replace(/^www\./, "");
+    return sites.some((s) => host === s || host.endsWith(`.${s}`));
+  } catch { return false; }
+}
+
+// The query without `-site:` exclusions: Google News returns nothing at all when they're present,
+// so for news they're dropped from the search and applied locally with isExcludedUrl().
+function withoutSiteExclusions(ast) {
+  const isSiteNot = (n) => n.op === "not" && n.child.op === "term" && n.child.value.startsWith("site:");
+  if (ast.op === "and") {
+    if (isSiteNot(ast.right)) return withoutSiteExclusions(ast.left);
+    if (isSiteNot(ast.left)) return withoutSiteExclusions(ast.right);
+    return { ...ast, left: withoutSiteExclusions(ast.left), right: withoutSiteExclusions(ast.right) };
+  }
+  if (ast.op === "or") return { ...ast, left: withoutSiteExclusions(ast.left), right: withoutSiteExclusions(ast.right) };
+  return ast;
+}
+
+// The whole query in Google / Brave syntax: implicit AND, OR, quotes, -exclude.
+function toEngineQuery(ast, top = true) {
+  switch (ast.op) {
+    case "term": return show(ast);
+    case "and": return `${toEngineQuery(ast.left, false)} ${toEngineQuery(ast.right, false)}`;
+    case "or": { const s = `${toEngineQuery(ast.left, false)} OR ${toEngineQuery(ast.right, false)}`; return top ? s : `(${s})`; }
+    case "not": { const c = toEngineQuery(ast.child, false); return `-${ast.child.op === "and" ? `(${c})` : c}`; } // OR already brings its own parens
+  }
+}
+
+// ----- src/schedule.js -----
+// When alerts run, and how far back each run searches.
+//
+// schedule: "manual"  → only when you click Check now
+//           "daily" | "weekly" | "monthly" → automatically, once per period
+// window:   "day" | "week" | "month" → how far back the sources are searched
+
+const SCHEDULES = {
+  manual: { label: "Manual", days: null },
+  daily: { label: "Automatic, daily", days: 1 },
+  weekly: { label: "Automatic, weekly", days: 7 },
+  monthly: { label: "Automatic, monthly", days: 30 },
+};
+
+const WINDOWS = {
+  day: { label: "past day", days: 1 },
+  week: { label: "past week", days: 7 },
+  month: { label: "past month", days: 31 },
+};
+
+const DAY = 864e5;
+const parseDb = (s) => (s ? new Date(s.replace(" ", "T") + "Z").getTime() : null);
+
+function isValidSchedule(s) { return Object.hasOwn(SCHEDULES, s); }
+function isValidWindow(w) { return Object.hasOwn(WINDOWS, w); }
+
+// Smallest window that covers `days`.
+function windowCovering(days) {
+  if (days <= 1.5) return "day";
+  if (days <= 8) return "week";
+  return "month";
+}
+
+// How far back a run should search. `requested` is "auto" or a window name.
+//  - auto + automatic alert: its period, widened if runs were missed (computer off).
+//  - auto + manual alert: back to the last check (a week on the first run).
+// Never more than a month: that's the widest the sources support.
+function windowFor(alert, requested = "auto", now = Date.now()) {
+  if (isValidWindow(requested)) return requested;
+  const last = parseDb(alert.last_checked_at);
+  const sinceLast = last ? (now - last) / DAY : null;
+  const period = SCHEDULES[alert.schedule]?.days;
+  if (period) return windowCovering(Math.max(period, sinceLast ?? period));
+  return sinceLast === null ? "week" : windowCovering(sinceLast);
+}
+
+function nextRunAt(alert) {
+  const period = SCHEDULES[alert.schedule]?.days;
+  if (!period) return null;
+  const last = parseDb(alert.last_checked_at);
+  return last ? last + period * DAY : Date.now();
+}
+
+// Due a few minutes early so a run doesn't slip a whole tick each period.
+function isDue(alert, now = Date.now()) {
+  const next = nextRunAt(alert);
+  return next !== null && next - 5 * 60e3 <= now;
+}
+
+function scheduleLabel(alert) {
+  return SCHEDULES[alert.schedule]?.label ?? "Manual";
+}
+
+// ----- src/core.js -----
+// Shared, browser-safe logic: used by the server app (src/checker.js, src/sources.js)
+// and the single-page web app (web/app.js). No Node APIs, no storage, no network calls.
+
+
+const MAX_TERMS = 4;
+
+// ---------- text helpers ----------
+
+const NAMED = { quot: '"', apos: "'", lt: "<", gt: ">", nbsp: " ", amp: "&" };
+const decode = (s) =>
+  s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e) =>
+    e[0] === "#"
+      ? String.fromCodePoint(e[1].toLowerCase() === "x" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10))
+      : NAMED[e.toLowerCase()] ?? m);
+
+// Decode first: RSS descriptions carry entity-escaped HTML like "&lt;a href=...&gt;".
+const stripHtml = (s = "") =>
+  decode(decode(s).replace(/<[^>]*>/g, " ")).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+
+const toIso = (s) => { const d = new Date(s); return isNaN(d) ? null : d.toISOString(); };
+
+// Serper returns dates like "3 hours ago", "2 days ago" or "Dec 10, 2026".
+function parseDate(s, now = Date.now()) {
+  if (!s) return null;
+  const rel = String(s).match(/(\d+)\s*(second|minute|min|hour|day|week|month)s?\s+ago/i);
+  if (rel) {
+    const unit = { second: 1e3, minute: 6e4, min: 6e4, hour: 3.6e6, day: 864e5, week: 6048e5, month: 2592e6 }[rel[2].toLowerCase()];
+    return new Date(now - Number(rel[1]) * unit).toISOString();
+  }
+  return toIso(s);
+}
+
+const scale = (n, max) => Math.min(1, Math.log10(1 + Math.max(0, n || 0)) / Math.log10(1 + max));
+
+function normalizeUrl(raw) {
+  try {
+    const u = new URL(raw);
+    u.hash = "";
+    for (const k of [...u.searchParams.keys()]) {
+      if (/^(utm_|fbclid|gclid|ref$|ref_src|mc_)/i.test(k)) u.searchParams.delete(k);
+    }
+    u.hostname = u.hostname.replace(/^www\./, "");
+    return u.toString().replace(/\/$/, "");
+  } catch {
+    return raw;
+  }
+}
+
+// ---------- search windows ----------
+
+const TBS = { day: "qdr:d", week: "qdr:w", month: "qdr:m" }; // Google / Serper
+// HN is slow-moving, so it always looks back at least a week (repeats are deduplicated).
+const hnDays = (win) => Math.max(WINDOWS[win]?.days ?? 7, 7);
+// Results dated before the search window (plus a day of slack) are ignored; undated web pages are kept.
+const maxAgeDays = (win) => Math.max(WINDOWS[win]?.days ?? 7, 7) + 1;
+
+// ---------- source response mapping ----------
+// Raw result shape: { source, url, title, headline?, text, publishedAt, engagement, engineMatched?, engine?, threadId? }
+
+function hnSearchUrl(term, win, now = Date.now()) {
+  const q = encodeURIComponent(term.replace(/"/g, ""));
+  const since = Math.floor(now / 1000) - hnDays(win) * 86400;
+  // typoTolerance=false: otherwise "semrush" also matches "sampling", "stakeholder", ...
+  // Time-limited: otherwise a rarely-discussed brand returns posts from years ago.
+  return `https://hn.algolia.com/api/v1/search_by_date?query=${q}&tags=(story,comment)&hitsPerPage=40&typoTolerance=false&numericFilters=${encodeURIComponent(`created_at_i>${since}`)}`;
+}
+
+function mapHn(data) {
+  return (data.hits || [])
+    .filter((h) => (h.comment_text || h.title) && !h._tags?.includes("dead"))
+    .map((h) => {
+      const isComment = Boolean(h.comment_text);
+      return {
+        source: "hackernews",
+        url: `https://news.ycombinator.com/item?id=${h.objectID}`,
+        title: isComment ? `Comment in: ${h.story_title || "HN thread"}` : h.title,
+        // Only the item's own words: a comment shouldn't match because of its thread's title.
+        text: stripHtml(isComment ? h.comment_text : [h.title, h.story_text].filter(Boolean).join(" ")),
+        publishedAt: h.created_at,
+        engagement: isComment ? 0.15 : scale(h.points ?? 0, 500),
+        threadId: isComment ? h.story_id : null,
+      };
+    });
+}
+
+// Serper request body. 10 results (Serper's default): free accounts refuse num > 10
+// together with operators like OR, quotes, -exclude or site: ("Query pattern not allowed").
+const serperBody = (q, win) => JSON.stringify({ q, tbs: TBS[win] ?? TBS.week });
+
+function mapSerperNews(data) {
+  return (data.news || []).map((r) => ({
+    source: "news",
+    url: r.link,
+    title: `${stripHtml(r.title)}${r.source ? ` - ${r.source}` : ""}`,
+    headline: stripHtml(r.title),
+    text: stripHtml(`${r.title} ${r.snippet || ""}`),
+    publishedAt: parseDate(r.date),
+    engagement: 0.3,
+    engineMatched: true, engine: "Google News via Serper",
+  }));
+}
+
+function mapSerperWeb(data) {
+  return (data.organic || []).map((r) => ({
+    source: "web",
+    url: r.link,
+    title: stripHtml(r.title),
+    text: stripHtml(`${r.title} ${r.snippet || ""}`),
+    publishedAt: parseDate(r.date),
+    engagement: 0.3,
+    engineMatched: true, engine: "Google via Serper",
+  }));
+}
+
+// ---------- the pipeline ----------
+
+// Which searches to run. Engines (news, web) get the whole query once; keyword sources get
+// one call per term. Google News returns nothing when a query has -site:, so news searches without it.
+function planSearches(ast, sourceNames, engineNames) {
+  const terms = positiveTerms(ast).slice(0, MAX_TERMS);
+  const engineQuery = toEngineQuery(ast);
+  const newsQuery = toEngineQuery(withoutSiteExclusions(ast));
+  return sourceNames.flatMap((name) =>
+    (engineNames.has(name) ? [name === "news" ? newsQuery : engineQuery] : terms).map((q) => ({ name, q })));
+}
+
+const ageHours = (publishedAt, now) => (publishedAt ? (now - new Date(publishedAt).getTime()) / 3.6e6 : null);
+
+// Priority answers "should I look at this today?":
+//   high   = the brand is the subject (named in the headline) AND it's fresh (<24h) or getting traction
+//   medium = the brand is the subject, or a passing mention that's getting traction
+//   low    = passing mention
+// `score` (0..1) only orders mentions within a priority.
+function scoreMention(ast, r, { inTitle }, now = Date.now()) {
+  const age = ageHours(r.publishedAt, now);
+  const recency = age === null ? 0.3 : Math.max(0, Math.min(1, 1 - age / (24 * 7)));
+  const engagement = r.engagement ?? 0;
+  const score = Math.round((0.45 * engagement + 0.35 * recency + 0.2 * (inTitle ? 1 : 0)) * 100) / 100;
+  const traction = engagement >= 0.5;
+  const fresh = age !== null && age <= 24;
+  const priority = inTitle && (fresh || traction) ? "high" : inTitle || traction ? "medium" : "low";
+  return { score, priority };
+}
+
+// ~300 characters around the first place the alert matches, so you can see the mention in context.
+function excerpt(text, ast, width = 300) {
+  const clean = (text || "").replace(/\s+/g, " ").trim();
+  if (clean.length <= width) return clean;
+  let at = -1;
+  for (const v of positiveValues(ast)) {
+    const i = clean.toLowerCase().indexOf(v);
+    if (i !== -1 && (at === -1 || i < at)) at = i;
+  }
+  if (at === -1) return clean.slice(0, width) + "…";
+  const start = Math.max(0, at - Math.floor(width / 3));
+  const end = Math.min(clean.length, start + width);
+  return (start > 0 ? "…" : "") + clean.slice(start, end) + (end < clean.length ? "…" : "");
+}
+
+// Several matching comments in one HN thread become one mention ("+N more").
+function collapseThreads(results) {
+  const byThread = new Map();
+  const out = [];
+  for (const r of results) {
+    if (!r.threadId) { out.push(r); continue; }
+    const first = byThread.get(r.threadId);
+    if (first) { first.extra = (first.extra || 0) + 1; continue; }
+    const copy = { ...r };
+    byThread.set(r.threadId, copy);
+    out.push(copy);
+  }
+  for (const r of byThread.values()) if (r.extra) r.title += ` (+${r.extra} more comment${r.extra > 1 ? "s" : ""})`;
+  return out;
+}
+
+// Raw results from all sources → scored mentions ready to store.
+// Dedupes by normalized URL, applies -site: and the age limit, keeps matches
+// (or engine matches we can't verify, unless an excluded term is visible), merges HN threads, scores.
+function processResults(ast, raw, win, now = Date.now()) {
+  const excluded = negativeTerms(ast);
+  const seen = new Map();
+  for (const r of raw) {
+    if (!r.url) continue;
+    const url = normalizeUrl(r.url);
+    if (!seen.has(url)) seen.set(url, { ...r, url });
+  }
+
+  const kept = [];
+  for (const r of seen.values()) {
+    if (isExcludedUrl(ast, r.url)) continue;
+    if (r.publishedAt && now - new Date(r.publishedAt).getTime() > maxAgeDays(win) * 864e5) continue;
+    const text = `${r.headline ?? r.title} ${r.text}`;
+    const local = matches(ast, text);
+    const trusted = !local && r.engineMatched && !excluded.some((v) => termMatches(text, v));
+    if (local || trusted) kept.push({ ...r, bodyOnly: trusted });
+  }
+
+  const mentions = collapseThreads(kept).map((r) => {
+    // Comments' titles are their thread's, so only stories / articles can name the brand in the headline.
+    const inTitle = !r.bodyOnly && !r.threadId && matches(ast, r.headline ?? r.title);
+    const { score, priority } = scoreMention(ast, r, { inTitle }, now);
+    const snippet = r.bodyOnly
+      ? `Mentioned in the article text, not the headline (matched by ${r.engine || r.source}).`
+      : excerpt(r.text, ast);
+    return { source: r.source, url: r.url, title: r.title, snippet, publishedAt: r.publishedAt, score, priority };
+  });
+  return { resultCount: seen.size, matchedCount: kept.length, mentions };
+}
+
+// ---------- HTML ----------
+
+const esc = (s = "") =>
+  String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+// Only http(s) links go into emails and pages.
+const safeUrl = (u) => (/^https?:\/\//i.test(u) ? u : "#");
+
+const PRIORITY_COLORS = { high: "#c0392b", medium: "#d68910", low: "#7f8c8d" };
+
+// Digest as a standalone HTML page / email body. Items need { title, url, source, published_at|publishedAt, snippet, priority }.
+function renderDigestHtml(alert, items) {
+  const groups = ["high", "medium", "low"].map((p) => [p, items.filter((m) => m.priority === p)]).filter(([, l]) => l.length);
+  const body = groups.map(([p, list]) => `
+    <h3 style="color:${PRIORITY_COLORS[p]};text-transform:uppercase;font-size:13px;margin:24px 0 8px">${p} priority (${list.length})</h3>
+    ${list.map((m) => {
+      const date = m.published_at || m.publishedAt;
+      return `
+      <div style="margin:0 0 14px">
+        <a href="${esc(safeUrl(m.url))}" style="font-weight:600;color:#1a5fb4">${esc(m.title || m.url)}</a>
+        <div style="font-size:12px;color:#666">${esc(m.source)}${date ? " · " + esc(date.slice(0, 10)) : ""}</div>
+        <div style="font-size:14px;color:#333">${esc((m.snippet || "").slice(0, 220))}</div>
+      </div>`;
+    }).join("")}`).join("");
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${esc(alert.name)} mentions</title></head><body style="font-family:system-ui,sans-serif;max-width:640px;margin:auto;padding:16px">
+    <h2 style="margin:0">${items.length} new mention${items.length === 1 ? "" : "s"}: ${esc(alert.name)}</h2>
+    <div style="color:#666;font-size:13px">Query: <code>${esc(alert.query)}</code></div>${body}
+  </body></html>`;
+}
+
+// ----- web/app.js -----
+// Mention Alerts: single-page version. Everything runs in the visitor's browser:
+// alerts, mentions and the Serper key are kept in this browser's localStorage and
+// searches go straight from the browser to Serper and Hacker News. No server, no email.
+//
+// Shares its query parser, scheduling and scoring with the server app (src/).
+// `npm run build:web` inlines everything into one docs/index.html for static hosting.
+
+
+
+// ---------- storage (this browser only) ----------
+
+const STORE_KEY = "mention-alerts:v1";
+const MAX_MENTIONS_PER_ALERT = 500;
+
+const blankState = () => ({ version: 1, nextId: 1, alerts: [], mentions: {}, settings: { serperKey: "" } });
+
+function loadState() {
+  try {
+    const s = JSON.parse(localStorage.getItem(STORE_KEY));
+    if (s && Array.isArray(s.alerts) && s.mentions && s.settings) return s;
+  } catch { /* fall through */ }
+  return blankState();
+}
+
+let state = loadState();
+
+function saveState() {
+  try {
+    localStorage.setItem(STORE_KEY, JSON.stringify(state));
+  } catch {
+    // Storage full: keep the newest mentions and try once more.
+    for (const id of Object.keys(state.mentions)) state.mentions[id] = state.mentions[id].slice(0, 150);
+    localStorage.setItem(STORE_KEY, JSON.stringify(state));
+    flash("This browser's storage was full, so only the newest 150 mentions per alert were kept. Export your data on the Settings page to keep a copy.", "err");
+  }
+}
+
+const nowDb = () => new Date().toISOString().slice(0, 19).replace("T", " "); // same format schedule.js expects
+const findAlert = (id) => state.alerts.find((a) => a.id === id);
+const mentionsOf = (id) => (state.mentions[id] ||= []);
+const serperKey = () => state.settings.serperKey || "";
+
+const PRIORITY_RANK = { high: 0, medium: 1, low: 2 };
+const mentionDay = (m) => (m.publishedAt || m.foundAt.replace(" ", "T") + "Z").slice(0, 10);
+function sortMentions(list) {
+  list.sort((a, b) => mentionDay(b).localeCompare(mentionDay(a))
+    || PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority] || b.score - a.score);
+}
+
+// ---------- sources (called directly from the browser) ----------
+
+const ENGINE_NAMES = new Set(["news", "web"]);
+const SOURCE_LABELS = { hackernews: "Hacker News", news: "News (Google via Serper)", web: "Web (Google via Serper)" };
+
+async function fetchJson(url, options = {}, label = "source") {
+  let res;
+  try {
+    res = await fetch(url, { ...options, signal: AbortSignal.timeout(20000) });
+  } catch (e) {
+    throw new Error(e.name === "TimeoutError" ? `${label} took too long to answer` : `couldn't reach ${label} (offline, or blocked by a browser extension)`);
+  }
+  if (res.status === 401 || res.status === 403) throw new Error(`${label} rejected the API key: check it on the Settings page`);
+  if (!res.ok) throw new Error(`${label} ${res.status}: ${(await res.text()).slice(0, 160)}`);
+  return res.json();
+}
+
+const serperSearch = (kind, q, win) => fetchJson(`https://google.serper.dev/${kind}`, {
+  method: "POST",
+  headers: { "X-API-KEY": serperKey(), "Content-Type": "application/json" },
+  body: serperBody(q, win),
+}, "Serper");
+
+const webSources = {
+  hackernews: async (q, win) => mapHn(await fetchJson(hnSearchUrl(q, win), {}, "Hacker News")),
+  news: async (q, win) => mapSerperNews(await serperSearch("news", q, win)),
+  web: async (q, win) => mapSerperWeb(await serperSearch("search", q, win)),
+};
+
+// News and web need a Serper key; Hacker News is free.
+const activeSourceNames = () => (serperKey() ? ["hackernews", "news", "web"] : ["hackernews"]);
+
+// ---------- checking ----------
+
+async function runCheck(alert, requestedWindow = "auto") {
+  const win = windowFor(alert, requestedWindow);
+  const ast = parse(alert.query);
+  const raw = [];
+  const errors = [];
+  await Promise.all(planSearches(ast, activeSourceNames(), ENGINE_NAMES).map(async ({ name, q }) => {
+    try { raw.push(...await webSources[name](q, win)); }
+    catch (e) { errors.push(`${SOURCE_LABELS[name]}: ${e.message}`); }
+  }));
+
+  const { mentions: found } = processResults(ast, raw, win);
+  const list = mentionsOf(alert.id);
+  const known = new Set(list.map((m) => m.url));
+  const foundAt = nowDb();
+  let added = 0;
+  for (const m of found) {
+    if (known.has(m.url)) continue;
+    known.add(m.url);
+    list.push({ ...m, foundAt, digested: false });
+    added++;
+  }
+  sortMentions(list);
+  if (list.length > MAX_MENTIONS_PER_ALERT) list.length = MAX_MENTIONS_PER_ALERT;
+  alert.last_checked_at = foundAt;
+  saveState();
+  return { added, errors, window: win };
+}
+
+// Automatic alerts run when the page is opened and they're due.
+async function runDueOnOpen() {
+  const due = state.alerts.filter((a) => isDue(a));
+  if (!due.length) return;
+  flash(`Running ${due.length} automatic alert${due.length > 1 ? "s" : ""} that ${due.length > 1 ? "are" : "is"} due…`, "info");
+  render();
+  let added = 0;
+  const problems = [];
+  for (const a of due) {
+    busy.add(a.id);
+    render();
+    try {
+      const r = await runCheck(a);
+      added += r.added;
+      if (r.errors.length) problems.push(`${a.name}: ${r.errors.join("; ")}`);
+    } catch (e) { problems.push(`${a.name}: ${e.message}`); }
+    busy.delete(a.id);
+  }
+  flash(`Ran ${due.length} automatic alert${due.length > 1 ? "s" : ""}: ${added} new mention${added === 1 ? "" : "s"}.${problems.length ? ` Problems: ${problems.join(" | ")}` : ""}`,
+    problems.length ? "err" : "ok");
+  render();
+}
+
+// ---------- digests (no email from a web page: copy or download instead) ----------
+
+const undigested = (alert) => mentionsOf(alert.id).filter((m) => !m.digested);
+
+function digestText(alert, items) {
+  const lines = [`${items.length} new mention${items.length === 1 ? "" : "s"}: ${alert.name}`, `Query: ${alert.query}`, ""];
+  for (const p of ["high", "medium", "low"]) {
+    const group = items.filter((m) => m.priority === p);
+    if (!group.length) continue;
+    lines.push(`${p.toUpperCase()} PRIORITY (${group.length})`);
+    for (const m of group) {
+      lines.push(`- ${m.title}`, `  ${m.url}`, `  ${m.source}${m.publishedAt ? " · " + m.publishedAt.slice(0, 10) : ""}`);
+      if (m.snippet) lines.push(`  ${m.snippet.slice(0, 220)}`);
+    }
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
+function markDigested(items) {
+  for (const m of items) m.digested = true;
+  saveState();
+}
+
+function download(filename, content, type) {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  const a = Object.assign(document.createElement("a"), { href: url, download: filename });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const slug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "alert";
+const today = () => new Date().toISOString().slice(0, 10);
+
+// ---------- UI state ----------
+
+const busy = new Set();          // alert ids being checked
+let notice = null;               // { text, kind }
+let draft = {};                  // new-alert form values kept after a validation error
+
+function flash(text, kind = "ok") { notice = { text, kind }; }
+
+// Navigate and draw once. Setting location.hash redraws via "hashchange", so drawing here
+// too would use up the notice and the second draw would show the page without it.
+function go(hash) {
+  if (location.hash === hash || (hash === "#/" && !location.hash)) render();
+  else location.hash = hash;
+}
+
+const fmtLocal = (ms) => new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+const fmtDb = (s) => (s ? fmtLocal(Date.parse(s.replace(" ", "T") + "Z")) : "never");
+
+function runsText(a) {
+  const next = nextRunAt(a);
+  if (next === null) return scheduleLabel(a);
+  return `${scheduleLabel(a)} · next ${next <= Date.now() ? "when you open this page" : fmtLocal(next)}`;
+}
+
+const scheduleOptions = (selected = "manual") => Object.entries(SCHEDULES)
+  .map(([v, s]) => `<option value="${v}" ${v === selected ? "selected" : ""}>${esc(s.label)}</option>`).join("");
+
+function noticeHtml() {
+  if (!notice) return "";
+  const html = `<div class="notice ${notice.kind === "ok" ? "" : notice.kind}" role="status">${esc(notice.text)}</div>`;
+  notice = null;
+  return html;
+}
+
+function sourcesHtml() {
+  const on = Boolean(serperKey());
+  return `<table>
+    <tr><td>✅ Hacker News</td><td class="muted">free, no key</td></tr>
+    <tr><td>${on ? "✅" : "⚪"} News</td><td class="muted">${on ? "Google News via Serper" : "off: add a Serper key in Settings"}</td></tr>
+    <tr><td>${on ? "✅" : "⚪"} Web</td><td class="muted">${on ? "Google via Serper (includes Reddit, X, Instagram pages Google has indexed)" : "off: add a Serper key in Settings"}</td></tr>
+  </table>`;
+}
+
+// ---------- views ----------
+
+function homeView() {
+  const rows = state.alerts.slice().reverse().map((a) => `<tr>
+      <td><a href="#/alert/${a.id}">${esc(a.name)}</a><div class="muted"><code>${esc(a.query)}</code></div></td>
+      <td>${mentionsOf(a.id).length}</td>
+      <td class="muted">${busy.has(a.id) ? "Checking…" : esc(runsText(a))}</td>
+      <td class="muted">${esc(fmtDb(a.last_checked_at))}</td></tr>`).join("");
+  const keyBanner = serperKey() ? "" : `<div class="notice info">Only Hacker News is searched until you add a free Serper key on the <a href="#/settings">Settings</a> page. It turns on Google web and news results.</div>`;
+  return `${keyBanner}
+    <div class="card"><h2>New alert</h2>
+      <form data-action="create">
+        <label for="f-name">Name</label>
+        <input id="f-name" name="name" required maxlength="100" value="${esc(draft.name || "")}" placeholder="My brand">
+        <label for="f-query">Query: names separated by commas (cleartrip, clear trip), or words, "exact phrases", AND / OR / NOT, -exclude, -site:yourbrand.com</label>
+        <input id="f-query" name="query" required maxlength="300" value="${esc(draft.query || "")}" placeholder="acme, acme corp -site:acme.com">
+        <label for="f-schedule">Runs</label>
+        <select id="f-schedule" name="schedule">${scheduleOptions(draft.schedule)}</select>
+        <div class="muted">Manual: only when you click Check now. Automatic: runs once a day, week or month <b>when you open this page</b> and it's due, searching that period.</div>
+        <p><button>Create alert and run first check</button></p>
+      </form></div>
+    <div class="card"><h2>Alerts</h2>
+      ${rows ? `<div class="wrap"><table><tr><th>Alert</th><th>Mentions</th><th>Runs</th><th>Last check</th></tr>${rows}</table></div>` : `<p class="muted">No alerts yet.</p>`}
+    </div>
+    <div class="card"><h3>Sources</h3>${sourcesHtml()}
+      <p class="muted">Your alerts, mentions and key are saved only in this browser on this computer. Use Export on the Settings page to back them up or move them.</p></div>`;
+}
+
+function chartSvg(list) {
+  const counts = new Map();
+  for (const m of list) counts.set(mentionDay(m), (counts.get(mentionDay(m)) || 0) + 1);
+  const days = [...Array(30)].map((_, i) => new Date(Date.now() - (29 - i) * 864e5).toISOString().slice(0, 10));
+  const max = Math.max(1, ...days.map((d) => counts.get(d) || 0));
+  const W = 840, H = 140, bw = W / 30;
+  const bars = days.map((d, i) => {
+    const n = counts.get(d) || 0, h = (n / max) * (H - 30);
+    return `<rect x="${i * bw + 2}" y="${H - 18 - h}" width="${bw - 4}" height="${h}" fill="#1a5fb4" rx="2"><title>${d}: ${n}</title></rect>`
+      + (i % 5 === 0 ? `<text x="${i * bw + 2}" y="${H - 4}" font-size="10" fill="#777">${d.slice(5)}</text>` : "");
+  }).join("");
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Mentions per day, last 30 days">
+    <text x="0" y="10" font-size="10" fill="#777">max ${max}/day</text>${bars}</svg>`;
+}
+
+function alertView(a) {
+  const list = mentionsOf(a.id);
+  const pending = undigested(a).length;
+  const isBusy = busy.has(a.id);
+  const rows = list.map((m) => `<tr>
+      <td><span class="pill ${esc(m.priority)}">${esc(m.priority)}</span></td>
+      <td><a href="${esc(safeUrl(m.url))}" target="_blank" rel="noopener noreferrer">${esc(m.title || m.url)}</a>
+        <div class="muted">${esc((m.snippet || "").slice(0, 220))}</div></td>
+      <td>${esc(m.source)}</td><td class="muted">${esc(mentionDay(m))}</td></tr>`).join("");
+  const credits = serperKey() ? "Uses 2 Serper credits." : "Hacker News only (no Serper key).";
+  return `<div class="card"><h2>${esc(a.name)}</h2>
+      <div class="muted"><code>${esc(a.query)}</code></div>
+      <div class="muted">Runs: ${esc(runsText(a))} · last check ${esc(fmtDb(a.last_checked_at))}</div>
+      <form data-action="check" data-id="${a.id}" class="row" style="margin-top:12px">
+        <select name="window" aria-label="How far back to search" ${isBusy ? "disabled" : ""}>
+          <option value="auto">Since last check (${esc(WINDOWS[windowFor(a)].label)})</option>
+          ${Object.entries(WINDOWS).map(([v, w]) => `<option value="${v}">${esc(w.label[0].toUpperCase() + w.label.slice(1))}</option>`).join("")}
+        </select>
+        <button ${isBusy ? "disabled" : ""}>${isBusy ? "Checking…" : "Check now"}</button>
+        <span class="muted">${credits}</span>
+      </form>
+      <div class="row" style="margin-top:12px">
+        <button class="ghost" data-click="copy-digest" data-id="${a.id}" ${pending ? "" : "disabled"}>Copy digest (${pending} new)</button>
+        <button class="ghost" data-click="download-digest" data-id="${a.id}" ${pending ? "" : "disabled"}>Download digest</button>
+        <button class="danger" data-click="delete" data-id="${a.id}">Delete alert</button>
+      </div>
+      <form data-action="schedule" data-id="${a.id}" class="row" style="margin-top:12px">
+        <label for="s-${a.id}" style="margin:0">Runs</label>
+        <select id="s-${a.id}" name="schedule">${scheduleOptions(a.schedule)}</select>
+        <button class="ghost">Save</button>
+      </form>
+    </div>
+    <div class="card"><h3>Mentions per day</h3>${chartSvg(list)}</div>
+    <div class="card">${rows ? `<div class="wrap"><table><tr><th></th><th>Mention</th><th>Source</th><th>Date</th></tr>${rows}</table></div>` : `<p class="muted">No mentions yet.</p>`}</div>`;
+}
+
+function settingsView() {
+  const key = serperKey();
+  return `<div class="card"><h2>Serper API key</h2>
+      <p class="muted">Turns on Google web and news results. Get a free key at <a href="https://serper.dev" target="_blank" rel="noopener noreferrer">serper.dev</a>.
+      It's saved only in this browser and sent only to Serper. Each check uses 2 credits.</p>
+      <form data-action="save-key" class="row">
+        <input name="key" type="password" autocomplete="off" style="flex:1;min-width:220px"
+          placeholder="${key ? `Saved: ••••${esc(key.slice(-4))}. Paste a new key to replace it` : "Paste your Serper key"}" aria-label="Serper API key">
+        <button>Save and test</button>
+        ${key ? `<button type="button" class="ghost" data-click="remove-key">Remove key</button>` : ""}
+      </form>
+    </div>
+    <div class="card"><h2>Your data</h2>
+      <p class="muted">Alerts and mentions live only in this browser. Clearing browser data deletes them. Export makes a backup file you can import here or in another browser. Your Serper key is never included in exports.</p>
+      <div class="row">
+        <button class="ghost" data-click="export">Export data</button>
+        <button class="ghost" data-click="import-pick">Import data…</button>
+        <input type="file" id="import-file" accept="application/json,.json" data-change="import" hidden>
+        <button class="danger" data-click="wipe">Delete all alerts</button>
+      </div>
+    </div>
+    <div class="card"><h3>Sources</h3>${sourcesHtml()}</div>`;
+}
+
+function render() {
+  const app = document.getElementById("app");
+  const route = location.hash.replace(/^#/, "") || "/";
+  const m = route.match(/^\/alert\/(\d+)$/);
+  let body;
+  if (route === "/settings") body = settingsView();
+  else if (m && findAlert(Number(m[1]))) body = alertView(findAlert(Number(m[1])));
+  else if (m) body = `<div class="card"><p>That alert doesn't exist in this browser. <a href="#/">Back to alerts</a></p></div>`;
+  else body = homeView();
+  app.innerHTML = noticeHtml() + body;
+  document.title = route === "/settings" ? "Settings · Mention Alerts" : m && findAlert(Number(m[1])) ? `${findAlert(Number(m[1])).name} · Mention Alerts` : "Mention Alerts";
+}
+
+// ---------- actions ----------
+
+async function checkAndReport(alert, window) {
+  busy.add(alert.id);
+  render();
+  try {
+    const r = await runCheck(alert, window);
+    flash(`Checked the ${WINDOWS[r.window].label}: ${r.added} new mention${r.added === 1 ? "" : "s"}.${r.errors.length ? ` Problems: ${r.errors.join("; ")}` : ""}`,
+      r.errors.length ? "err" : "ok");
+  } catch (e) {
+    flash(`Check failed: ${e.message}`, "err");
+  } finally {
+    busy.delete(alert.id);
+    render();
+  }
+}
+
+const formActions = {
+  async create(form) {
+    const data = Object.fromEntries(new FormData(form));
+    const name = (data.name || "").trim();
+    const query = (data.query || "").trim();
+    const schedule = isValidSchedule(data.schedule) ? data.schedule : "manual";
+    draft = { name, query, schedule };
+    try { parse(query); } catch (e) { flash(`Query problem: ${e.message}`, "err"); return render(); }
+    if (!name) { flash("Give the alert a name.", "err"); return render(); }
+    const alert = { id: state.nextId++, name, query, schedule, created_at: nowDb(), last_checked_at: null };
+    state.alerts.push(alert);
+    state.mentions[alert.id] = [];
+    saveState();
+    draft = {};
+    location.hash = `#/alert/${alert.id}`;
+    await checkAndReport(alert, "auto");
+  },
+  async check(form) {
+    const alert = findAlert(Number(form.dataset.id));
+    if (!alert || busy.has(alert.id)) return;
+    await checkAndReport(alert, new FormData(form).get("window"));
+  },
+  schedule(form) {
+    const alert = findAlert(Number(form.dataset.id));
+    const value = new FormData(form).get("schedule");
+    if (!alert || !isValidSchedule(value)) return;
+    alert.schedule = value;
+    saveState();
+    flash(`Runs: ${runsText(alert)}.`);
+    render();
+  },
+  async "save-key"(form) {
+    const key = String(new FormData(form).get("key") || "").trim();
+    if (!key) { flash("Paste a key first.", "err"); return render(); }
+    const previous = state.settings.serperKey;
+    state.settings.serperKey = key;
+    try {
+      await serperSearch("search", "test", "week"); // one credit
+      saveState();
+      flash("Saved. The Serper key works: web and news search are on.");
+    } catch (e) {
+      state.settings.serperKey = previous;
+      flash(`Not saved: ${e.message}`, "err");
+    }
+    render();
+  },
+};
+
+const clickActions = {
+  "copy-digest": async (id) => {
+    const alert = findAlert(id);
+    const items = undigested(alert);
+    if (!items.length) return;
+    try {
+      await navigator.clipboard.writeText(digestText(alert, items));
+      markDigested(items);
+      flash(`Copied ${items.length} mention${items.length === 1 ? "" : "s"} to the clipboard. Paste them into an email or chat.`);
+    } catch {
+      flash("The browser blocked copying. Use Download digest instead.", "err");
+    }
+    render();
+  },
+  "download-digest": (id) => {
+    const alert = findAlert(id);
+    const items = undigested(alert);
+    if (!items.length) return;
+    download(`${slug(alert.name)}-mentions-${today()}.html`, renderDigestHtml(alert, items), "text/html");
+    markDigested(items);
+    flash(`Downloaded ${items.length} mention${items.length === 1 ? "" : "s"}.`);
+    render();
+  },
+  delete: (id) => {
+    const alert = findAlert(id);
+    if (!alert || !confirm(`Delete "${alert.name}" and its ${mentionsOf(id).length} mentions from this browser?`)) return;
+    state.alerts = state.alerts.filter((a) => a.id !== id);
+    delete state.mentions[id];
+    saveState();
+    flash(`Deleted "${alert.name}".`);
+    go("#/");
+  },
+  "remove-key": () => {
+    if (!confirm("Remove the Serper key from this browser?")) return;
+    state.settings.serperKey = "";
+    saveState();
+    flash("Key removed. Only Hacker News will be searched.");
+    render();
+  },
+  export: () => {
+    const { settings, ...rest } = state; // never export the key
+    download(`mention-alerts-backup-${today()}.json`, JSON.stringify({ ...rest, exportedAt: new Date().toISOString() }, null, 2), "application/json");
+    flash("Exported. The file has your alerts and mentions, but not your Serper key.");
+    render();
+  },
+  "import-pick": () => document.getElementById("import-file").click(),
+  wipe: () => {
+    if (!confirm(`Delete all ${state.alerts.length} alerts and their mentions from this browser? Export first if you want a backup. Your Serper key is kept.`)) return;
+    state = { ...blankState(), settings: state.settings };
+    saveState();
+    flash("All alerts deleted.");
+    go("#/");
+  },
+};
+
+async function importFile(file) {
+  try {
+    const data = JSON.parse(await file.text());
+    const ok = Array.isArray(data.alerts) && data.mentions && typeof data.mentions === "object"
+      && data.alerts.every((a) => Number.isInteger(a.id) && typeof a.name === "string" && typeof a.query === "string");
+    if (!ok) throw new Error("this isn't a Mention Alerts export");
+    for (const a of data.alerts) {
+      parse(a.query); // reject broken queries up front
+      if (!isValidSchedule(a.schedule)) a.schedule = "manual";
+    }
+    if (!confirm(`Replace the ${state.alerts.length} alerts in this browser with the ${data.alerts.length} in this file? Your Serper key is kept.`)) return;
+    const nextId = Math.max(0, ...data.alerts.map((a) => a.id)) + 1;
+    state = { version: 1, nextId, alerts: data.alerts, mentions: data.mentions, settings: state.settings };
+    saveState();
+    flash(`Imported ${data.alerts.length} alert${data.alerts.length === 1 ? "" : "s"}.`);
+  } catch (e) {
+    flash(`Import failed: ${e.message}`, "err");
+  }
+  go("#/");
+}
+
+document.addEventListener("submit", (e) => {
+  const form = e.target.closest("form[data-action]");
+  if (!form) return;
+  e.preventDefault();
+  formActions[form.dataset.action]?.(form);
+});
+
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-click]");
+  if (!btn) return;
+  clickActions[btn.dataset.click]?.(Number(btn.dataset.id));
+});
+
+document.addEventListener("change", (e) => {
+  if (e.target.matches("[data-change=import]") && e.target.files[0]) importFile(e.target.files[0]);
+});
+
+// Another tab changed the data: reload it.
+window.addEventListener("storage", (e) => { if (e.key === STORE_KEY) { state = loadState(); render(); } });
+window.addEventListener("hashchange", render);
+
+render();
+runDueOnOpen();
+</script>
+</body>
+</html>
